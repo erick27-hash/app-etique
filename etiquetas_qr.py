@@ -9,8 +9,10 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -20,8 +22,16 @@ from tkinter import ttk, filedialog, messagebox
 from urllib.parse import urljoin
 
 import requests
-import zxingcpp
 from PIL import Image
+
+# O leitor de QR em imagem (zxing-cpp) precisa do "Visual C++ Redistributable" do Windows.
+# Se ele nao carregar, o programa abre do mesmo jeito (antes dava "DLL load failed" e fechava).
+try:
+    import zxingcpp
+    ZX_ERRO = None
+except Exception as _e:
+    zxingcpp = None
+    ZX_ERRO = str(_e) or "falha ao carregar"
 
 try:
     import win32print
@@ -31,7 +41,7 @@ try:
 except ImportError:
     WIN = False
 
-VERSAO = "1.2.1"
+VERSAO = "1.3.0"
 # Endereco do version.json publicado (o Publicador de Atualizacoes mostra o endereco certo).
 # Tambem pode ser definido sem editar o codigo: crie o arquivo atualizacao_url.txt na pasta de dados.
 URL_ATUALIZACAO = "https://raw.githubusercontent.com/erick27-hash/app-etique/main/version.json"
@@ -47,6 +57,13 @@ if getattr(sys, "frozen", False):  # versao instalada (.exe): os dados ficam em 
 else:
     PASTA = os.path.dirname(os.path.abspath(__file__))
 ARQ_CONTAGEM = os.path.join(PASTA, "contagem_etiquetas.json")
+LOCK = threading.RLock()          # protege a contagem (tela do PC + celular mexem ao mesmo tempo)
+
+
+def caminho_recurso(nome):
+    """Arquivo que acompanha o programa (funciona no .py e dentro do .exe)."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, nome)
 
 
 # ---------------------------------------------------------------- contagem semanal
@@ -54,10 +71,11 @@ def segunda_de(dt):
     return (dt - timedelta(days=dt.weekday())).date().isoformat()
 
 
-def estado_novo(dt, fechamento=None):
+def estado_novo(dt, fechamento=None, fechamento_semana=None):
     return {"semana": segunda_de(dt), "dias": [0] * 6, "total": 0,
             "consolidado_em": dt.isoformat(timespec="seconds"),
-            "fechamento_anterior": fechamento}
+            "fechamento_anterior": fechamento, "fechamento_semana": fechamento_semana,
+            "aplicados": []}
 
 
 def carregar():
@@ -67,23 +85,51 @@ def carregar():
             e = json.load(f)
         if len(e["dias"]) != 6:
             raise ValueError
+        e.setdefault("fechamento_anterior", None)
+        e.setdefault("fechamento_semana", None)   # semana a que o "fechamento_anterior" pertence
+        e.setdefault("aplicados", [])             # ids de ajustes do celular ja somados (evita contar 2x)
         return e
     except Exception:
         return estado_novo(agora)
 
 
 def salvar(e):
+    """Grava em arquivo temporario e troca: se o PC desligar no meio, a contagem nao corrompe."""
     try:
-        with open(ARQ_CONTAGEM, "w", encoding="utf-8") as f:
+        tmp = ARQ_CONTAGEM + ".tmp"
+        with LOCK, open(tmp, "w", encoding="utf-8") as f:
             json.dump(e, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, ARQ_CONTAGEM)
     except OSError:
         pass
+
+
+def manutencao(e, agora=None):
+    """Vira a semana na segunda (guarda o resultado final) e consolida o total as 17h.
+    Roda a cada 5 s na tela e tambem antes de qualquer pedido do celular."""
+    agora = agora or datetime.now()
+    with LOCK:
+        if e["semana"] != segunda_de(agora):
+            novo = estado_novo(agora, fechamento=sum(e["dias"]), fechamento_semana=e["semana"])
+            novo["aplicados"] = e.get("aplicados", [])
+            e.clear()
+            e.update(novo)
+            salvar(e)
+            return True
+        marco = agora.replace(hour=HORA_FECHAMENTO, minute=0, second=0, microsecond=0)
+        if agora < marco:
+            marco -= timedelta(days=1)
+        if datetime.fromisoformat(e["consolidado_em"]) < marco:
+            e["total"] = sum(e["dias"])
+            e["consolidado_em"] = agora.isoformat(timespec="seconds")
+            salvar(e)
+            return True
+    return False
 
 
 # ---------------------------------------------------------------- painel para o celular
 PORTA = 8765
 ARQ_CONFIG = os.path.join(PASTA, "config_celular.json")
-LOCK = threading.Lock()
 
 
 def carregar_config():
@@ -108,18 +154,14 @@ CONFIG = carregar_config()
 
 
 def montar_dados(e):
-    return {"dias": list(e["dias"]), "total": e["total"], "soma": sum(e["dias"]),
-            "consolidado_em": datetime.fromisoformat(e["consolidado_em"]).strftime("%d/%m %H:%M"),
-            "fechamento_anterior": e.get("fechamento_anterior"),
-            "hoje": datetime.now().weekday()}
-
-
-def consolidar_estado(estado):
-    """Recalcula o total a partir dos dias (o mesmo do botao 'Atualizar total agora')."""
     with LOCK:
-        estado["total"] = sum(estado["dias"])
-        estado["consolidado_em"] = datetime.now().isoformat(timespec="seconds")
-        salvar(estado)
+        manutencao(e)
+        return {"dias": list(e["dias"]), "total": e["total"], "soma": sum(e["dias"]),
+                "consolidado_em": datetime.fromisoformat(e["consolidado_em"]).strftime("%d/%m %H:%M"),
+                "fechamento_anterior": e.get("fechamento_anterior"),
+                "fechamento_semana": e.get("fechamento_semana"),
+                "semana": e["semana"],
+                "hoje": datetime.now().weekday()}
 
 
 def ajustar(estado, delta):
@@ -128,11 +170,47 @@ def ajustar(estado, delta):
     if wd > 5:
         return False
     with LOCK:
+        manutencao(estado)
         estado["dias"][wd] = max(0, estado["dias"][wd] + delta)
         estado["total"] = sum(estado["dias"])
         estado["consolidado_em"] = datetime.now().isoformat(timespec="seconds")
         salvar(estado)
     return True
+
+
+def aplicar_ops(estado, ops):
+    """Soma os ajustes que o celular fez (inclusive os feitos com o PC fechado).
+    Cada ajuste tem um id: se o celular reenviar (queda de rede), ele nao e contado 2x.
+    Ajuste de dia (d) com delta (v) feito na semana (s)."""
+    mudou = False
+    with LOCK:
+        manutencao(estado)
+        aplicados = estado.setdefault("aplicados", [])
+        vistos = set(aplicados)
+        for op in ops[:5000]:
+            try:
+                oid, s = str(op["id"])[:64], str(op["s"])
+                d, v = int(op["d"]), int(op["v"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if oid in vistos or v == 0 or not 0 <= d <= 5 or abs(v) > 100000:
+                continue
+            vistos.add(oid)
+            aplicados.append(oid)
+            if s == estado["semana"]:
+                estado["dias"][d] = max(0, estado["dias"][d] + v)
+                mudou = True
+            elif s == estado.get("fechamento_semana") and estado.get("fechamento_anterior") is not None:
+                # ajuste feito na semana que o PC ja encerrou (PC ficou fechado na virada)
+                estado["fechamento_anterior"] = max(0, estado["fechamento_anterior"] + v)
+                mudou = True
+        del aplicados[:-1000]
+        if mudou:
+            estado["total"] = sum(estado["dias"])
+            estado["consolidado_em"] = datetime.now().isoformat(timespec="seconds")
+        salvar(estado)
+    return mudou
+
 
 PAGINA = """<!doctype html>
 <html lang="pt-br"><head><meta charset="utf-8">
@@ -207,32 +285,47 @@ def iniciar_servidor(estado, sujo):
             elif self.path.startswith("/api/dados"):
                 if not self._autorizado():
                     return self._enviar(401, {"erro": "nao autorizado"})
-                self._enviar(200, montar_dados(dict(estado)))
+                self._enviar(200, montar_dados(estado))
             elif self.path.startswith("/dados"):
-                self._enviar(200, montar_dados(dict(estado)))
+                self._enviar(200, montar_dados(estado))
             else:
                 self._enviar(200, corpo=PAGINA.encode("utf-8"), tipo="text/html; charset=utf-8")
 
+        def _corpo(self):
+            n = min(int(self.headers.get("Content-Length", 0) or 0), 2_000_000)
+            return json.loads(self.rfile.read(n) or b"{}")
+
         def do_POST(self):
-            if self.path.startswith("/api/atualizar"):  # botao Atualizar do celular
-                if not self._autorizado():
-                    return self._enviar(401, {"erro": "nao autorizado"})
-                consolidar_estado(estado)
-                sujo["v"] = True
-                return self._enviar(200, montar_dados(dict(estado)))
-            if not self.path.startswith("/api/ajuste"):
+            rota = self.path.split("?")[0]
+            if rota not in ("/api/ajuste", "/api/sync", "/api/atualizar"):
                 return self._enviar(404, {"erro": "nao encontrado"})
             if not self._autorizado():
                 return self._enviar(401, {"erro": "nao autorizado"})
             try:
-                n = int(self.headers.get("Content-Length", 0))
-                delta = 1 if json.loads(self.rfile.read(n))["delta"] > 0 else -1
+                corpo = self._corpo()
+                if rota == "/api/ajuste":      # app antigo: +1/-1 no dia de hoje
+                    delta = 1 if corpo["delta"] > 0 else -1
+                elif rota == "/api/sync":      # app novo: lista de ajustes (vale offline tambem)
+                    ops = corpo.get("ops", [])
+                    if not isinstance(ops, list):
+                        raise ValueError
             except Exception:
                 return self._enviar(400, {"erro": "pedido invalido"})
-            if not ajustar(estado, delta):
-                return self._enviar(409, {"erro": "domingo nao conta"})
-            sujo["v"] = True  # a tela do PC se redesenha no proximo tick
-            self._enviar(200, montar_dados(dict(estado)))
+            if rota == "/api/ajuste":
+                if not ajustar(estado, delta):
+                    return self._enviar(409, {"erro": "domingo nao conta"})
+                sujo["v"] = True
+            elif rota == "/api/sync":
+                if aplicar_ops(estado, ops):
+                    sujo["v"] = True  # a tela do PC se redesenha no proximo tick
+            else:                              # /api/atualizar: recalcula o total
+                with LOCK:
+                    manutencao(estado)
+                    estado["total"] = sum(estado["dias"])
+                    estado["consolidado_em"] = datetime.now().isoformat(timespec="seconds")
+                    salvar(estado)
+                sujo["v"] = True
+            self._enviar(200, montar_dados(estado))
 
         def log_message(self, *a):
             pass
@@ -268,71 +361,14 @@ def separar(zpl):
     return etiquetas
 
 
-# ---------------------------------------------------------------- data de emissao das etiquetas
-_DATA = re.compile(
-    r"(?<!\d)(?:(\d{1,2})[/.-](\d{1,2})[/.-](\d{4}|\d{2})|(\d{4})-(\d{2})-(\d{2}))(?!\d)"
-    r"(?:[\sT,]*(?:as\s|às\s|-\s)?(\d{1,2}):(\d{2})(?::(\d{2}))?)?", re.I)
-
-
-def _texto_zpl(trecho):
-    """Decodifica o escape _C3_A3 (^FH) do ZPL para texto normal."""
-    def sub(m):
-        return bytes(int(x, 16) for x in re.findall(r"_([0-9A-Fa-f]{2})", m.group())).decode("utf-8", "ignore")
-    return re.sub(r"(?:_[0-9A-Fa-f]{2})+", sub, trecho)
-
-
-def _datas_em(texto):
-    achadas = []
-    for m in _DATA.finditer(texto):
-        g = m.groups()
-        try:
-            if g[0]:
-                d, mo, a = int(g[0]), int(g[1]), int(g[2])
-                a += 2000 if a < 100 else 0
-            else:
-                a, mo, d = int(g[3]), int(g[4]), int(g[5])
-            hh = int(g[6]) if g[6] else None
-            dt = datetime(a, mo, d, hh or 0, int(g[7]) if g[7] else 0, int(g[8]) if g[8] else 0)
-        except ValueError:
-            continue
-        achadas.append((dt, hh is not None))
-    return achadas
-
-
-def data_emissao(bloco):
-    """Procura a data que vem junto da palavra 'emissao' nos textos (^FD) da etiqueta."""
-    campos = [_texto_zpl(c) for c in re.findall(r"\^F[DV](.*?)\^FS", bloco, flags=re.S | re.I)]
-    for i, c in enumerate(campos):
-        if re.search(r"emiss", c, re.I):
-            achadas = _datas_em(" ".join(campos[i:i + 3]))
-            if achadas:
-                return achadas[0]
-    return None
-
-
-def resumo_emissao(etiquetas):
-    """Texto com a primeira e a ultima data de emissao entre as etiquetas coladas."""
-    if not etiquetas:
-        return ""
-    itens = []
-    for n, b in enumerate(etiquetas, 1):
-        r = data_emissao(b)
-        if r:
-            itens.append((r[0], n, r[1]))
-    if not itens:
-        return "Data de emissão não encontrada como texto no código (pode estar dentro da imagem da etiqueta)."
-    primeira, ultima = min(itens, key=lambda x: (x[0], x[1])), max(itens, key=lambda x: (x[0], x[1]))
-
-    def f(x):
-        return x[0].strftime("%d/%m/%Y %H:%M" if x[2] else "%d/%m/%Y") + f" (etiqueta {x[1]})"
-    sem = len(etiquetas) - len(itens)
-    return f"Emissão  ·  primeira: {f(primeira)}   ·   última: {f(ultima)}" + (f"   ·   {sem} sem data" if sem else "")
-
-
 def tem_qr(bloco, imagem):
     """QR criado por comando (^BQ) ou desenhado dentro da imagem da etiqueta."""
     if re.search(r"\^BQ", bloco, re.I):
         return True
+    if zxingcpp is None:
+        # Sem o leitor de imagem: na duvida imprime as etiquetas que usam imagem/grafico
+        # (e onde o QR pode estar desenhado), em vez de deixar alguma etiqueta de fora.
+        return bool(re.search(r"\^(?:XG|IM|GF)|~DG", bloco, re.I))
     return any(c.format == zxingcpp.BarcodeFormat.QRCode
                for c in zxingcpp.read_barcodes(imagem.convert("L")))
 
@@ -431,6 +467,22 @@ def baixar_atualizacao(d):
     return None
 
 
+def instalar_vcredist():
+    """Baixa e instala o Visual C++ Redistributable (o Windows pede permissao de administrador).
+    E ele que falta quando aparece 'DLL load failed while importing zxingcpp'."""
+    arq = "vc_redist.x64.exe" if struct.calcsize("P") * 8 == 64 else "vc_redist.x86.exe"
+    r = requests.get(f"https://aka.ms/vs/17/release/{arq}", timeout=180)
+    r.raise_for_status()
+    destino = os.path.join(tempfile.gettempdir(), arq)
+    with open(destino, "wb") as f:
+        f.write(r.content)
+    import ctypes
+    ok = ctypes.windll.shell32.ShellExecuteW(None, "runas", destino, "/install /passive /norestart",
+                                             None, 1)
+    if ok <= 32:
+        raise RuntimeError("A instalacao foi cancelada (e preciso permitir como administrador).")
+
+
 def agendar_reinicio(trocar=None):
     """Cria um .bat que espera este programa fechar, troca o .exe (se preciso) e abre de novo."""
     if getattr(sys, "frozen", False):
@@ -496,13 +548,38 @@ def main():
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+    try:  # barra de tarefas: usa o icone do programa (e nao o do Python)
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("EtiquetasQR.Contagem")
+    except Exception:
+        pass
     root = tk.Tk()
     root.title("Etiquetas QR")
     root.geometry("980x800")
     root.minsize(880, 700)
     root.configure(bg=FUNDO)
+    ico = caminho_recurso("icone.ico")
     try:
-        root.iconbitmap(os.path.join(os.path.dirname(os.path.abspath(__file__)), "icone.ico"))
+        root.iconbitmap(default=ico)  # janela, barra de tarefas e Alt+Tab
+    except Exception:
+        try:
+            root.iconbitmap(ico)
+        except Exception:
+            pass
+    fotos = {}  # guarda as imagens (o Tk apaga a imagem se ninguem a referencia)
+    try:
+        from PIL import ImageTk
+        im_ico = Image.open(ico)
+        try:
+            im_ico.size = max(im_ico.info.get("sizes") or [im_ico.size])  # maior tamanho do .ico
+        except Exception:
+            pass
+        fotos["logo"] = ImageTk.PhotoImage(im_ico.convert("RGBA").resize((48, 48), Image.LANCZOS))
+        fotos["janela"] = ImageTk.PhotoImage(im_ico.convert("RGBA").resize((64, 64), Image.LANCZOS))
+        try:
+            root.iconphoto(True, fotos["janela"])
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -528,9 +605,12 @@ def main():
     # ------------------------------------------------------------ cabecalho
     cab = tk.Frame(root, bg=FUNDO)
     cab.pack(fill="x", padx=22, pady=(18, 8))
-    logo = tk.Canvas(cab, width=48, height=48, bg=FUNDO, highlightthickness=0)
-    retangulo_arredondado(logo, 2, 2, 46, 46, 12, fill=LARANJA, outline="")
-    logo.create_text(24, 24, text="QR", fill="#111111", font=(FONTE, 15, "bold"))
+    if "logo" in fotos:
+        logo = tk.Label(cab, image=fotos["logo"], bg=FUNDO, bd=0)
+    else:
+        logo = tk.Canvas(cab, width=48, height=48, bg=FUNDO, highlightthickness=0)
+        retangulo_arredondado(logo, 2, 2, 46, 46, 12, fill=LARANJA, outline="")
+        logo.create_text(24, 24, text="QR", fill="#111111", font=(FONTE, 15, "bold"))
     logo.pack(side="left")
     tit = tk.Frame(cab, bg=FUNDO)
     tit.pack(side="left", padx=12)
@@ -551,6 +631,20 @@ def main():
                           activebackground="#000000", activeforeground=LARANJA,
                           command=lambda: instalar_update())
     btn_faixa.pack(side="right", padx=12, pady=6)
+
+    # aviso: leitor de QR em imagem indisponivel (falta componente do Windows)
+    faixa_zx = tk.Frame(root, bg="#E53935")
+    tk.Label(faixa_zx, bg="#E53935", fg="#FFFFFF", font=(FONTE, 10, "bold"), justify="left",
+             text="O leitor de QR em imagem não carregou (falta um componente do Windows).\n"
+                  "Na dúvida, o programa imprime também as etiquetas com imagem.").pack(side="left", padx=16, pady=8)
+    btn_zx = tk.Button(faixa_zx, text="Corrigir agora", bg="#111111", fg="#FFFFFF", relief="flat", bd=0,
+                       font=(FONTE, 10, "bold"), padx=14, pady=4, cursor="hand2",
+                       activebackground="#000000", activeforeground="#FFFFFF",
+                       command=lambda: corrigir_zx())
+    btn_zx.pack(side="right", padx=12, pady=6)
+    if zxingcpp is None:
+        faixa_zx.pack(fill="x", padx=22, pady=(0, 6), after=cab)
+    fix = {"fim": False, "erro": None}
 
     # ------------------------------------------------------------ cartao: contagem
     c1 = cartao(root)
@@ -610,8 +704,6 @@ def main():
 
     ferr = tk.Frame(c2, bg=CARD)
     ferr.pack(fill="x", padx=20, pady=(0, 8))
-    lbl_emissao = rotulo(c2, "", fg=LARANJA, font=(FONTE, 9, "bold"), anchor="w", justify="left")
-    lbl_emissao.pack(fill="x", padx=20, pady=(0, 6))
     txt = tk.Text(c2, wrap="none", font=("Consolas", 9), bg="#0F0F0F", fg=TEXTO,
                   insertbackground=LARANJA, relief="flat", selectbackground=LARANJA,
                   selectforeground="#111111", highlightthickness=1, highlightbackground=BORDA,
@@ -651,15 +743,28 @@ def main():
         lbl_fech.config(text="" if fa is None else f"Resultado final da semana anterior (sábado): {fa}")
 
     def consolidar():
-        estado["total"] = soma()
-        estado["consolidado_em"] = datetime.now().isoformat(timespec="seconds")
-        salvar(estado)
+        with LOCK:
+            estado["total"] = soma()
+            estado["consolidado_em"] = datetime.now().isoformat(timespec="seconds")
+            salvar(estado)
         redesenhar()
 
     def mudar(i, delta):
-        estado["dias"][i] = max(0, estado["dias"][i] + delta)
-        salvar(estado)
+        with LOCK:
+            estado["dias"][i] = max(0, estado["dias"][i] + delta)
+            salvar(estado)
         redesenhar()
+
+    def corrigir_zx():
+        btn_zx.config(text="Instalando...", state="disabled")
+
+        def trabalho():
+            try:
+                instalar_vcredist()
+            except Exception as e:
+                fix["erro"] = str(e)
+            fix["fim"] = True
+        threading.Thread(target=trabalho, daemon=True).start()
 
     def alternar_edicao():
         editando["on"] = not editando["on"]
@@ -709,28 +814,15 @@ def main():
         """Soma n etiquetas ao dia de hoje (domingo nao conta)."""
         wd = datetime.now().weekday()
         if n > 0 and wd < 6:
-            estado["dias"][wd] += n
-            salvar(estado)
+            with LOCK:
+                manutencao(estado)
+                estado["dias"][wd] += n
+                salvar(estado)
             redesenhar()
 
     def verificar():
         """Roda a cada 5 s: atualiza a tela, zera a semana na segunda e atualiza o total as 17h."""
-        agora = datetime.now()
-        if estado["semana"] != segunda_de(agora):
-            # semana nova: guarda so o resultado final da semana que passou e zera os dias
-            final = soma()
-            novo = estado_novo(agora, fechamento=final)
-            estado.clear()
-            estado.update(novo)
-            salvar(estado)
-        else:
-            marco = agora.replace(hour=HORA_FECHAMENTO, minute=0, second=0, microsecond=0)
-            if agora < marco:
-                marco -= timedelta(days=1)
-            if datetime.fromisoformat(estado["consolidado_em"]) < marco:
-                estado["total"] = soma()
-                estado["consolidado_em"] = agora.isoformat(timespec="seconds")
-                salvar(estado)
+        manutencao(estado)
         redesenhar()
         root.after(5000, verificar)
 
@@ -790,10 +882,8 @@ def main():
         return separar(txt.get("1.0", "end"))
 
     def atualizar():
-        sel = selecionadas()
-        info.set(f"{len(sel)} etiquetas no código"
+        info.set(f"{len(selecionadas())} etiquetas no código"
                  + ("  ·  só as com QR code serão impressas" if so_qr.get() else ""))
-        lbl_emissao.config(text=resumo_emissao(sel))
 
     def abrir():
         f = filedialog.askopenfilename(filetypes=[("ZPL / texto", "*.zpl *.txt *.prn"), ("Todos", "*.*")])
@@ -874,6 +964,15 @@ def main():
         if sujo["v"]:  # o celular mexeu na contagem
             sujo["v"] = False
             redesenhar()
+        if fix["fim"]:
+            fix["fim"] = False
+            btn_zx.config(text="Corrigir agora", state="normal")
+            if fix["erro"]:
+                e, fix["erro"] = fix["erro"], None
+                messagebox.showerror("Não foi possível instalar", e)
+            else:
+                messagebox.showinfo("Quase lá", "Depois que a instalação do Windows terminar, "
+                                                "feche e abra o programa de novo.")
         if tratar_update():
             return
         n = len(txt.get("1.0", "end"))
